@@ -8,7 +8,7 @@ Night: tools are kept from solutions that were right on the held-back inputs, me
        tool, chunked when the reflex used the same pair twice, pruned when idle (see library.py).
 Twin:  the same Qwen on the same puzzles with the same samples, but it never keeps anything (no library, no reflex).
 Exam:  after the last night, puzzles whose combination of steps never appeared during the days. Creature with its
-       final library against the twin, plus which tools each exam win depended on.
+       final library against the twin, plus which tools winning code references.
 
     python3.13 workshop.py            # Qwen3-1.7B, 6 days x 20 puzzles, exam of 30
     python3.13 workshop.py --mock     # plumbing check with a mock thinker, no model download
@@ -19,7 +19,7 @@ import os
 import random
 import time
 
-from grids import day_tasks, exam_tasks, grid_text
+from grids import day_tasks, exam_tasks
 from library import Library, extract_code
 from sandbox import Sandbox
 
@@ -34,8 +34,11 @@ def prompt_for(task, lib, arity):
         parts.append("These functions already exist and you can call them directly (do not redefine them):\n"
                      + lib.listing(arity))
     for i, (a, b) in enumerate(task["train"], 1):
-        parts.append(f"Example {i} input:\n{grid_text(a)}\nExample {i} output:\n{grid_text(b)}")
-    parts.append("Write a Python function solve(g) that turns every example input into its output. You may "
+        parts.append(f"Example {i}\ng = {a!r}\nsolve(g) == {b!r}")
+    parts.append("Infer one rule that works for all three examples and new grids of different sizes. "
+                 "Write a Python function def solve(g): taking a list of lists of integers. "
+                 "Return a rectangular list of rows of integers, never text or a flat list. "
+                 "For NumPy arrays use return result.tolist(). You may "
                  "define helper functions with clear snake_case names and a one-line docstring; helpers that work "
                  "are kept for future puzzles. Do not use input(), files or __name__. Reply with one ```python "
                  "code block and nothing else.")
@@ -99,7 +102,7 @@ class Creature:
 
 
 def reflexable(rec):
-    """Could brute-force chaining alone reach this puzzle in principle? (no colour parameters, at most 2 steps)"""
+    """Generator stratum only. A learned tool can already combine steps or use colours."""
     return len(rec["prog"]) <= 2 and all(not p for _, p in rec["prog"])
 
 

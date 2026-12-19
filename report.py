@@ -6,7 +6,7 @@ import os
 def _line(name, s):
     return (f"{name:9s} right {s['right']:.3f}  tokens/puzzle {s['tokens']:7.1f}  reflex {s['reflex']:2d} "
             f"(right {s['reflex_right']})  qwen right {s['qwen_right']:2d}  fit-but-wrong {s['fit_but_wrong']:2d}  "
-            f"failed {s['failed']:2d}  |  not reachable by reflex: {s['hard_n']:2d}, right {s['hard_right']:.3f}")
+            f"failed {s['failed']:2d}  |  colour or 3-step generator: {s['hard_n']:2d}, right {s['hard_right']:.3f}")
 
 
 def write_text(res, out):
@@ -28,7 +28,7 @@ def write_text(res, out):
     ex = res.get("exam")
     if ex:
         L += ["EXAM (combinations never seen during the days)", "  " + _line("creature", ex["sum_creature"]),
-              "  " + _line("twin", ex["sum_twin"]), "", "  exam wins that depended on each tool:"]
+              "  " + _line("twin", ex["sum_twin"]), "", "  tools referenced by winning exam code:"]
         for t, ids in sorted(ex["depends"].items(), key=lambda kv: -len(kv[1])):
             L.append(f"    {t:30s} {len(ids)}  {' '.join(ids)}")
     with open(os.path.join(out, "report.txt"), "w", encoding="utf-8") as f:
@@ -114,7 +114,7 @@ function libView(lib){const v=el('div');const t=el('table');t.innerHTML='<tr><th
  v.appendChild(t);return v}
 function show(k){document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('on',b.dataset.k===k));const v=document.getElementById('view');v.innerHTML='';
  if(k==='exam'){const e=R.exam;v.appendChild(el('p','small',`Exam: creature right ${e.sum_creature.right} at ${e.sum_creature.tokens} tok/puzzle (reflex ${e.sum_creature.reflex}); twin right ${e.sum_twin.right} at ${e.sum_twin.tokens} tok/puzzle.`));
-  const dt=el('table');dt.innerHTML='<tr><th>tool</th><th>exam wins that depended on it</th></tr>'+Object.entries(e.depends).sort((a,b)=>b[1].length-a[1].length).map(([t,ids])=>`<tr><td>${t}</td><td>${ids.length}: ${ids.join(' ')}</td></tr>`).join('');v.appendChild(dt);v.appendChild(el('p'));
+  const dt=el('table');dt.innerHTML='<tr><th>tool</th><th>exam wins referencing it</th></tr>'+Object.entries(e.depends).sort((a,b)=>b[1].length-a[1].length).map(([t,ids])=>`<tr><td>${t}</td><td>${ids.length}: ${ids.join(' ')}</td></tr>`).join('');v.appendChild(dt);v.appendChild(el('p'));
   v.appendChild(cards(e.creature,e.twin))}
  else if(k==='lib'){v.appendChild(libView(R.days[R.days.length-1].library))}
  else{const d=R.days[+k];v.appendChild(nightView(d));v.appendChild(el('p'));v.appendChild(cards(d.creature,d.twin))}}
@@ -124,7 +124,7 @@ ch.appendChild(chart('right on held-back inputs',[{n:'creature',c:'#4a9cf7',v:R.
 const mt=Math.max(1,...R.days.map(d=>Math.max(d.sum_creature.tokens,d.sum_twin.tokens)));
 ch.appendChild(chart('Qwen tokens per puzzle',[{n:'creature',c:'#4a9cf7',v:R.days.map(d=>d.sum_creature.tokens)},{n:'twin',c:'#e0a03a',v:R.days.map(d=>d.sum_twin.tokens)}],mt));
 const ml=Math.max(1,...R.days.map(d=>d.library.length));
-ch.appendChild(chart('library size after each night / puzzles solved by reflex',[{n:'tools',c:'#7bd88f',v:R.days.map(d=>d.library.length)},{n:'reflex solves',c:'#c678dd',v:R.days.map(d=>d.sum_creature.reflex)}],Math.max(ml,...R.days.map(d=>d.sum_creature.reflex))));
+ch.appendChild(chart('library size after each night / reflex matches',[{n:'tools',c:'#7bd88f',v:R.days.map(d=>d.library.length)},{n:'reflex matches',c:'#c678dd',v:R.days.map(d=>d.sum_creature.reflex)}],Math.max(ml,...R.days.map(d=>d.sum_creature.reflex))));
 const tabs=document.getElementById('tabs');R.days.forEach((d,i)=>{const b=el('button','',`day ${d.day}`);b.dataset.k=''+i;b.onclick=()=>show(''+i);tabs.appendChild(b)});
 if(R.exam){const b=el('button','','exam');b.dataset.k='exam';b.onclick=()=>show('exam');tabs.appendChild(b)}
 const lb=el('button','','library');lb.dataset.k='lib';lb.onclick=()=>show('lib');tabs.appendChild(lb);

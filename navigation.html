@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GridPuzzles · Route replay</title>
+<style>
+*{box-sizing:border-box}body{background:#101820;color:#eff4f5;font:15px/1.5 system-ui;margin:0}
+main{width:min(1060px,94%);margin:32px auto}h1{font-size:clamp(28px,5vw,46px);letter-spacing:-.04em;margin:0}
+small,footer,figcaption,p{color:#afc2d0}small{letter-spacing:.14em}strong,b{color:#73e4c3}
+section{overflow:auto;padding:20px;background:#182530;border:1px solid #314451;border-radius:16px;margin:18px 0}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}td,th{padding:8px;text-align:right;border-bottom:1px solid #34424c}
+td:first-child,th:first-child{text-align:left}th{font-size:12px;color:#afc2d0}
+button,select{background:#283c48;color:inherit;padding:9px;border:1px solid #526574;border-radius:8px;cursor:pointer}
+nav,.grids,.work{display:flex;gap:14px;align-items:center;flex-wrap:wrap}nav{justify-content:space-between}
+input{width:100%;accent-color:#73e4c3}figure{margin:0;text-align:center;flex:1}
+canvas{width:100%;max-width:160px}#dial{max-width:235px}.work>div{flex:2;min-width:240px}
+#route{overflow-wrap:anywhere;font-size:18px}#summary{overflow:auto}footer{font-size:13px}
+</style>
+<main>
+<small>GRIDPUZZLES &nbsp; / &nbsp; NAVIGATION LAB</small>
+<h1>Which way to the target?</h1>
+<p id="setup"></p>
+<section id="summary"><table><thead><tr><th>Search order</th><th>Solved</th><th>False fits</th><th>Checks</th><th>Search seconds</th></tr></thead><tbody></tbody></table></section>
+<nav><select id="task" aria-label="Puzzle"></select><select id="pair" aria-label="Example"><option>Example 1</option><option>Example 2</option><option>Example 3</option></select>
+<div><button id="prev">←</button> <button id="play">Play</button> <button id="next">→</button></div></nav>
+<section>
+<div class="work"><figure><canvas id="dial" width="460" height="460"></canvas><figcaption>Goal straight ahead</figcaption></figure>
+<div><strong id="route"></strong>
+<p id="bearing"></p>
+<div class="grids"><figure><canvas id="start"></canvas><figcaption>Input</figcaption></figure>
+<figure><canvas id="attempt"></canvas><figcaption>Attempt</figcaption></figure>
+<figure><canvas id="goal"></canvas><figcaption>Target</figcaption></figure></div></div></div>
+<input type="range" min="0" value="0" id="step" aria-label="Attempt">
+<div id="status"></div>
+<table style="margin-top:16px"><thead><tr><th>Method</th><th>Committed path</th><th>Checks</th></tr></thead><tbody id="paths"></tbody></table></section>
+<footer>★ marks different outcomes for cosine and navigator. Replay shows the navigator's actual checks. Radius measures how much of the predicted move lies in the local plane. Each second step uses its own starting point and plane. A false fit matches the three examples and fails a hidden test. Search times exclude calibration, model loading and judging.</footer>
+</main>
+<script>
+const data=/*RESULT*/null;
+const el=id=>document.getElementById(id), s=data.settings;
+el('setup').textContent=[s.run?'Saved workshop tools':'Fixed tools',s.qwen?s.model+' · block '+s.block:'Pixel features · no model',s.colours?'Visible palette tools':data.names.length+' tools',s.budget+' checks per puzzle',data.calibration.toFixed(2)+' s calibration'].join('   /   ');
+for(const [mode,v] of Object.entries(data.summary)){
+ const tr=document.querySelector('tbody').insertRow();
+ if(mode==='navigator')tr.style.color='#73e4c3';
+ for(const value of [mode,v.right+' / '+data.rows.length,v.wrong_fit,v.checks,v.seconds.toFixed(3)])tr.insertCell().textContent=value;
+}
+const colors=['#0e171e','#489ffa','#ff6655','#46d197','#ffda66','#8094a6','#ec78bd','#fe913f','#87def0','#a34455'];
+function grid(id,g){
+ const c=el(id),x=c.getContext('2d');c.width=c.height=320;
+ if(!g){x.fillStyle='#ff9988';x.fillText('Tool failed',120,155);return}
+ const h=g.length,w=g[0].length,k=318/Math.max(h,w);
+ g.forEach((row,i)=>row.forEach((v,j)=>{x.fillStyle=colors[v];x.fillRect((320-w*k)/2+j*k,(320-h*k)/2+i*k,k-2,k-2)}))
+}
+const task=el('task'),step=el('step'),pair=el('pair');
+data.rows.forEach((r,i)=>task.add(new Option('Puzzle '+r.id+(r.navigator.right!==r.cosine.right?' ★':'')+' · '+(r.navigator.right?'solved':r.navigator.chain.length?'false fit':'no fit'),i)));
+function draw(){
+ const r=data.rows[task.selectedIndex],n=r.navigator,t=n.trace[+step.value],j=pair.selectedIndex;
+ grid('start',r.train[j][0]);grid('attempt',t.grids?.[j]);grid('goal',r.train[j][1]);
+ el('route').textContent=(s.colours?r.names.length+' tools · ':'')+(+step.value+1)+' / '+n.checks+'    '+t.chain.join(' → ');
+ el('bearing').textContent=t.degrees.toFixed(1)+'°    ·    '+Math.round(100*t.plane)+'% in plane    ·    cosine '+t.cosine.toFixed(3);
+ el('status').textContent=t.fit?(n.right?'All examples and both hidden tests passed.':'Fits the examples, fails a hidden test.'):'No match across all three examples.';
+ const x=el('dial').getContext('2d');x.clearRect(0,0,460,460);x.save();x.translate(230,230);
+ x.strokeStyle='#40586a';x.lineWidth=2;
+ for(let radius of [65,130,195]){x.beginPath();x.arc(0,0,radius,0,7);x.stroke()}
+ x.beginPath();x.moveTo(-195,0);x.lineTo(195,0);x.moveTo(0,195);x.lineTo(0,-195);x.stroke();
+ x.fillStyle='#73e4c3';x.font='bold 20px system-ui';x.textAlign='center';x.fillText('GOAL',0,-204);
+ x.rotate(t.degrees*Math.PI/180);x.strokeStyle=x.fillStyle='#ffc777';x.lineWidth=6;
+ x.beginPath();x.moveTo(0,0);x.lineTo(0,-195*t.plane);x.stroke();x.beginPath();x.arc(0,-195*t.plane,10,0,7);x.fill();x.restore()
+}
+let timer;
+function stop(){clearInterval(timer);timer=null;el('play').textContent='Play'}
+function reset(){
+ stop();
+ const row=data.rows[task.selectedIndex],body=el('paths');body.replaceChildren();
+ for(const mode of Object.keys(data.summary)){
+  const r=row[mode],tr=body.insertRow();
+  for(const val of [mode,r.chain.length?r.chain.join(' → ')+(r.right?' ✓':' ✗'):'No fit',r.checks])tr.insertCell().textContent=val;
+ }
+ step.max=data.rows[task.selectedIndex].navigator.checks-1;step.value=0;draw()}
+task.onchange=reset;pair.onchange=step.oninput=draw;
+el('next').onclick=()=>{step.stepUp();draw()};el('prev').onclick=()=>{step.stepDown();draw()};
+el('play').onclick=()=>{if(timer)return stop();if(step.value===step.max)step.value=0;draw();el('play').textContent='Pause';
+timer=setInterval(()=>{el('next').click();if(step.value===step.max)stop()},450)};
+reset();
+</script></html>

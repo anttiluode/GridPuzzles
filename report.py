@@ -6,7 +6,7 @@ import os
 def _line(name, s):
     return (f"{name:9s} right {s['right']:.3f}  tokens/puzzle {s['tokens']:7.1f}  reflex {s['reflex']:2d} "
             f"(right {s['reflex_right']})  qwen right {s['qwen_right']:2d}  fit-but-wrong {s['fit_but_wrong']:2d}  "
-            f"failed {s['failed']:2d}")
+            f"failed {s['failed']:2d}  |  not reachable by reflex: {s['hard_n']:2d}, right {s['hard_right']:.3f}")
 
 
 def write_text(res, out):

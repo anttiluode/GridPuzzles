@@ -94,13 +94,20 @@ class Creature:
         if self.lib is None:
             return None
         solved = [dict(code=r["code"], task_id=r["id"]) for r in recs if r["route"] == "qwen" and r["right"]]
-        chains = [r["chain"] for r in recs if r["route"] == "reflex"]
+        chains = [r["chain"] for r in recs if r["route"] == "reflex" and r["right"]]
         return self.lib.consolidate(self.box, day, solved, chains, namer=namer)
 
 
+def reflexable(rec):
+    """Could brute-force chaining alone reach this puzzle in principle? (no colour parameters, at most 2 steps)"""
+    return len(rec["prog"]) <= 2 and all(not p for _, p in rec["prog"])
+
+
 def summary(recs):
-    n = len(recs)
-    return dict(n=n, right=round(sum(r["right"] for r in recs) / n, 3),
+    n = max(1, len(recs))
+    hard = [r for r in recs if not reflexable(r)]
+    return dict(hard_n=len(hard), hard_right=round(sum(r["right"] for r in hard) / max(1, len(hard)), 3),
+                n=n, right=round(sum(r["right"] for r in recs) / n, 3),
                 tokens=round(sum(r["tokens"] for r in recs) / n, 1),
                 reflex=sum(r["route"] == "reflex" for r in recs),
                 reflex_right=sum(r["route"] == "reflex" and r["right"] for r in recs),

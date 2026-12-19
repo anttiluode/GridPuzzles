@@ -135,8 +135,8 @@ class Library:
             fp = None
             if info["arity"][name] == 1:
                 fp = self._fingerprint(sandbox, name)
-                if fp is None or fp.count("error") == len(self.probes) or fp in fps:
-                    why = "same behaviour as a kept tool" if fp in fps else "fails on every probe grid"
+                if fp is None or fp.count("error") > len(self.probes) // 4 or fp in fps:
+                    why = "same behaviour as a kept tool" if fp in fps else "errors on more than a quarter of the probe grids"
                     (log["merged"] if fp in fps else log["refused"]).append(dict(name=name, why=why))
                     sandbox.set_library(self.sources())
                     return fps.get(fp)          # a merged helper is replaced by the tool that does the same

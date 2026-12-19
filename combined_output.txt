@@ -1,0 +1,1257 @@
+========================================
+FILE: .gitignore
+========================================
+__pycache__/
+
+
+========================================
+FILE: LICENSE
+========================================
+MIT License
+
+Copyright (c) 2026 anttiluode
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+========================================
+FILE: README.md
+========================================
+# GridPuzzles
+
+A frozen Qwen3-1.7B that builds its own tool library by solving grid puzzles, and a twin that keeps nothing.
+
+The question: **can a small frozen model become measurably more capable through its own accumulated experience?**
+Here "capable" means it solves puzzles it hasn't seen, with fewer expensive thoughts, because of tools it wrote
+and kept itself. Nothing is trained, and no bigger model tells it what to keep.
+
+It's the same idea as a person at a computer. A human doesn't rewire their neurons to get a skill. They write a
+small program, check that it works, keep it, and later call it and build on it.
+
+## How it lives
+
+- **World:** small colour grids. Each puzzle is a hidden chain of 1–3 steps (flip, rotate, transpose, gravity,
+  crop, scale, tile, mirror, recolour, swap colours, keep one colour, draw a border), shown as 3 example pairs.
+  Two more inputs are held back. The checker is exact.
+- **Day:** for each puzzle, the creature tries two routes in order.
+  1. **Reflex (cheap):** chains of up to two of its own one-argument tools, checked on the examples. No Qwen.
+  2. **Thinking (expensive):** Qwen writes `solve(g)` as Python, 4 samples, and may call any tool in the library.
+     The first sample that reproduces every example is committed.
+
+  Either way, the answer is judged on the held-back inputs. Cost is the number of tokens Qwen generated.
+- **Night** (`library.py`):
+  - **Keep:** helpers and whole solutions from answers that were right on the held-back inputs. The creature names
+    its own whole solutions.
+  - **Merge:** a tool that behaves exactly like one already kept, on 12 fixed probe grids, is not added again.
+  - **Chunk:** a two-tool chain the reflex used twice in one day becomes one new tool.
+  - **Prune:** a tool unused for 3 days is dropped, unless another tool calls it. The library holds at most 40.
+- **Twin:** the same Qwen, the same puzzles and the same sampling seeds, but it never keeps anything.
+- **Exam:** after the last night, 30 puzzles whose combination of steps never appeared during the days. The
+  creature uses its final library and the twin starts with nothing. The report lists which tools each exam win
+  depended on.
+
+## Run
+
+```
+python3.13 -m pip install -r requirements.txt
+python3.13 workshop.py            # 6 days x 20 puzzles + exam of 30; roughly 1.5-2 h on a 3060 (estimate)
+python3.13 workshop.py --mock     # plumbing check, no model: a mock thinker that knows the answers
+python3.13 test_workshop.py       # tests
+```
+
+The first line printed names the device. Each run writes to `runs/<time>/`:
+- `workshop.html`: one page to open in a browser, with charts, every puzzle (click a card for the code and the
+  hidden program), the night logs, and the final library
+- `report.txt`
+- `results.json`: everything, including every sample's code
+- `library.py`: the creature's tool library after the last night, as code you can read
+
+## What would count as it working
+
+1. **Tokens per puzzle fall for the creature and not for the twin**, and more puzzles are solved by reflex over the
+   days.
+2. **The creature beats the twin on the exam**, which is made of combinations it never practised.
+3. **Exam wins depend on tools from earlier days.** If a win relies on a kept tool, then removing that tool removes
+   the ability.
+
+If tokens fall but exam accuracy stays the same, the library makes the creature cheaper but not smarter. That
+is still worth knowing.
+
+## Honest limits, before any result
+
+- **The generated code runs on your machine.** It runs in a separate worker process with a timeout, a small set of
+  builtins and a short allowed-import list, and code that uses dunders, files, os, sys or subprocess is refused. That
+  is a guard, not a real sandbox.
+- **The world's steps are simple.** Qwen already knows what "rotate" means. The experiment tests whether it keeps
+  and reuses what it writes, not whether it discovers new physics.
+- **Whole solutions to colour-specific puzzles rarely transfer.** "Recolour 3 to 7" is too specific to reuse, so
+  those tools should be pruned. The reusable ones should be the helpers.
+- **The reflex commits as soon as a chain fits the examples.** It can fit the examples and still be wrong on the
+  held-back inputs. The report counts this as "fit-but-wrong".
+- **The exam has no random-library control yet.** If the creature wins, the next control is a library of the same
+  size taken from another run's puzzles.
+
+## Results
+
+No Qwen run yet. So far it has only run with the mock thinker, which checks the plumbing and says nothing about
+Qwen: solutions run, tools are kept, merged and pruned, the reflex starts solving puzzles from day 2, and the page
+renders. The Qwen code path could not be exercised here either, because model downloads are blocked in my
+workspace.
+
+
+========================================
+FILE: grids.py
+========================================
+"""The world: small colour grids and hidden transformation programs.
+
+A grid is a list of lists of ints 0-9 (0 = background). A task is a hidden program, a chain of 1-3 primitives
+with their parameters, shown through 3 example pairs; 2 more inputs are held back as the test. The creature
+never sees the program, only the pairs, and the checker is exact.
+"""
+import random
+import numpy as np
+
+MAX_SIDE = 12
+
+
+# ---------- primitives (the world's physics; the creature never sees this file's code) ----------
+
+def _gravity_down(a):
+    out = np.zeros_like(a)
+    for c in range(a.shape[1]):
+        col = [v for v in a[:, c] if v != 0]
+        if col:
+            out[a.shape[0] - len(col):, c] = col
+    return out
+
+
+def _crop(a):
+    ys, xs = np.nonzero(a)
+    if len(ys) == 0:
+        return a
+    return a[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+
+
+def _border(a, c):
+    a = a.copy()
+    a[0, :] = c
+    a[-1, :] = c
+    a[:, 0] = c
+    a[:, -1] = c
+    return a
+
+
+def _swap(a, x, y):
+    b = a.copy()
+    b[a == x] = y
+    b[a == y] = x
+    return b
+
+
+# name -> (number of colour parameters, function(array, *params))
+PRIMS = {
+    "flip_lr":   (0, lambda a: a[:, ::-1]),
+    "flip_ud":   (0, lambda a: a[::-1, :]),
+    "rot90":     (0, lambda a: np.rot90(a, -1)),
+    "rot180":    (0, lambda a: np.rot90(a, 2)),
+    "transpose": (0, lambda a: a.T),
+    "gravity":   (0, _gravity_down),
+    "crop":      (0, _crop),
+    "scale2":    (0, lambda a: np.kron(a, np.ones((2, 2), dtype=a.dtype))),
+    "tile2":     (0, lambda a: np.tile(a, (2, 2))),
+    "mirror":    (0, lambda a: np.hstack([a, a[:, ::-1]])),
+    "recolor":   (2, lambda a, x, y: np.where(a == x, y, a)),
+    "swap":      (2, _swap),
+    "keep":      (1, lambda a, x: np.where(a == x, x, 0)),
+    "border":    (1, _border),
+}
+
+
+def run_program(prog, grid):
+    a = np.array(grid, dtype=int)
+    for name, params in prog:
+        a = PRIMS[name][1](a, *params)
+    return a.tolist()
+
+
+def family(prog):
+    return tuple(n for n, _ in prog)
+
+
+# ---------- task generation ----------
+
+def random_grid(rng, palette, need=None):
+    h, w = rng.randint(3, 6), rng.randint(3, 6)
+    dens = rng.uniform(0.3, 0.6)
+    g = [[(rng.choice(palette) if rng.random() < dens else 0) for _ in range(w)] for _ in range(h)]
+    if need is not None:
+        for c in need:
+            g[rng.randrange(h)][rng.randrange(w)] = c
+    return g
+
+
+def _params(rng, name, palette):
+    k = PRIMS[name][0]
+    if k == 0:
+        return ()
+    if name == "border":
+        return (rng.choice([c for c in range(1, 10) if c not in palette]),)
+    if name == "keep":
+        return (rng.choice(palette),)
+    if name == "recolor":
+        return (rng.choice(palette), rng.choice([c for c in range(1, 10) if c not in palette]))
+    if name == "swap":
+        x, y = rng.sample(palette, 2)
+        return (x, y)
+
+
+def make_task(rng, depth, families_ok=None, tries=200):
+    """A valid task of the given depth. families_ok(fam) can veto a family (used for the exam)."""
+    for _ in range(tries):
+        names = []
+        while len(names) < depth:
+            n = rng.choice(list(PRIMS))
+            if names and n == names[-1]:
+                continue                         # no immediate repeats (flip_lr twice is the identity)
+            names.append(n)
+        fam = tuple(names)
+        if families_ok is not None and not families_ok(fam):
+            continue
+        palette = rng.sample(range(1, 10), 3)
+        prog = [(n, _params(rng, n, palette)) for n in names]
+        need = [c for _, p in prog for c in p if c in palette]
+        pairs = []
+        ok = True
+        for _ in range(5):
+            g = random_grid(rng, palette, need)
+            out = run_program(prog, g)
+            if out == g or len(out) > MAX_SIDE or len(out[0]) > MAX_SIDE:
+                ok = False
+                break
+            pairs.append((g, out))
+        if not ok or len({str(o) for _, o in pairs}) < 3:
+            continue
+        return dict(prog=[[n, list(p)] for n, p in prog], family=list(fam), train=pairs[:3], test=pairs[3:])
+    raise RuntimeError("could not make a task")
+
+
+def day_tasks(rng, day, n):
+    w1 = max(0.2, 0.7 - 0.1 * (day - 1))
+    w3 = min(0.35, 0.07 * (day - 1))
+    w2 = 1 - w1 - w3
+    return [make_task(rng, rng.choices([1, 2, 3], [w1, w2, w3])[0]) for _ in range(n)]
+
+
+def exam_tasks(rng, n, seen_families):
+    """Compositions whose ordered family never appeared during the days: unfamiliar on purpose."""
+    seen = {tuple(f) for f in seen_families}
+    return [make_task(rng, rng.choices([2, 3], [0.6, 0.4])[0], families_ok=lambda f: f not in seen)
+            for _ in range(n)]
+
+
+def grid_text(g):
+    return "\n".join("".join(str(v) for v in row) for row in g)
+
+
+def probe_grids():
+    """Fixed grids for fingerprinting what a tool does (so two tools that behave the same count as one)."""
+    rng = random.Random(1234)
+    return [random_grid(rng, rng.sample(range(1, 10), 3)) for _ in range(12)]
+
+
+========================================
+FILE: library.py
+========================================
+"""The creature's tool library: functions it wrote itself, kept only if they earned it.
+
+Night rules (all checkable in the report):
+- Keep: a helper or a whole solve() from a solution that was right on the held-back test inputs
+  (generalise before retaining).
+- Merge: a tool that behaves exactly like one already kept (same outputs on fixed probe grids) is not added.
+- Chunk: a two-tool chain that the reflex found at least twice today becomes one new tool.
+- Prune: a tool unused for 3 days is dropped, unless another kept tool calls it; size is capped.
+"""
+import ast
+import re
+
+from grids import probe_grids
+
+
+def names_used(src):
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return set()
+    return {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+
+
+def top_functions(src):
+    """[(name, source, docstring)] for each top-level def."""
+    tree = ast.parse(src)
+    out = []
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            out.append((node.name, ast.unparse(node), ast.get_docstring(node) or ""))
+    return out
+
+
+def extract_code(text):
+    m = re.findall(r"```(?:python)?\s*\n(.*?)```", text, re.S)
+    if m:
+        return max(m, key=len)
+    m = re.search(r"(def solve\(.*)", text, re.S)          # unterminated block
+    return m.group(1) if m else ""
+
+
+class _Rename(ast.NodeTransformer):
+    def __init__(self, mapping):
+        self.m = mapping
+
+    def visit_Name(self, node):
+        if node.id in self.m:
+            node.id = self.m[node.id]
+        return node
+
+    def visit_FunctionDef(self, node):
+        if node.name in self.m:
+            node.name = self.m[node.name]
+        self.generic_visit(node)
+        return node
+
+
+def _body(src):
+    return "\n".join(ast.dump(n) for n in ast.parse(src).body[0].body)
+
+
+def rename(src, mapping):
+    return ast.unparse(_Rename(mapping).visit(ast.parse(src)))
+
+
+class Library:
+    def __init__(self, cap=40, idle_days=3):
+        self.tools = {}          # name -> dict(src, doc, born, last_used, uses, origin, fp)
+        self.cap = cap
+        self.idle_days = idle_days
+        self.probes = probe_grids()
+
+    # -------------------------------------------------- views
+    def sources(self):
+        return [(n, t["src"]) for n, t in self.tools.items()]
+
+    def listing(self, arity, limit=30):
+        rows = sorted(self.tools.items(), key=lambda kv: -kv[1]["uses"])[:limit]
+        out = []
+        for n, t in rows:
+            try:
+                args = ast.parse(t["src"]).body[0].args.args
+                sig = ", ".join(a.arg for a in args)
+            except Exception:                                   # noqa: BLE001
+                sig = "g"
+            doc = t["doc"].strip().split("\n")[0][:90] or "(no description)"
+            out.append(f"- {n}({sig}): {doc}")
+        return "\n".join(out)
+
+    def snapshot(self):
+        return [dict(name=n, **{k: v for k, v in t.items() if k != "fp"}) for n, t in self.tools.items()]
+
+    def mark_used(self, names, day):
+        for n in names:
+            if n in self.tools:
+                self.tools[n]["uses"] += 1
+                self.tools[n]["last_used"] = day
+
+    def used_by(self, src):
+        """Library tools a piece of code depends on, following calls between tools."""
+        todo = list(names_used(src) & set(self.tools))
+        seen = set()
+        while todo:
+            n = todo.pop()
+            if n in seen:
+                continue
+            seen.add(n)
+            todo += list(names_used(self.tools[n]["src"]) & set(self.tools) - seen)
+        return seen
+
+    # -------------------------------------------------- night
+    def _fingerprint(self, sandbox, name):
+        res = sandbox.tools([name], self.probes).get(name)
+        return None if res is None else str(res)
+
+    def consolidate(self, sandbox, day, solved, reflex_chains, namer=None):
+        """solved: list of dict(code, task_id) right on test. reflex_chains: list of chains found today.
+        Returns a log of what happened, for the report."""
+        log = dict(kept=[], merged=[], refused=[], chunked=[], pruned=[])
+        fps = {t["fp"]: n for n, t in self.tools.items() if t.get("fp")}
+
+        def add(name, src, doc, origin):
+            base, k = name, 2
+            while name in self.tools:
+                name = f"{base}_{k}"
+                k += 1
+            if name != base:
+                src = rename(src, {base: name})
+            trial = self.sources() + [(name, src)]
+            info = sandbox.set_library(trial)
+            if name in info["bad"] or name not in info["arity"]:
+                log["refused"].append(dict(name=name, why=info["bad"].get(name, "not defined")))
+                sandbox.set_library(self.sources())
+                return None
+            fp = None
+            if info["arity"][name] == 1:
+                fp = self._fingerprint(sandbox, name)
+                if fp is None or fp.count("error") == len(self.probes) or fp in fps:
+                    why = "same behaviour as a kept tool" if fp in fps else "fails on every probe grid"
+                    (log["merged"] if fp in fps else log["refused"]).append(dict(name=name, why=why))
+                    sandbox.set_library(self.sources())
+                    return fps.get(fp)          # a merged helper is replaced by the tool that does the same
+                fps[fp] = name
+            else:
+                same = [n for n, t in self.tools.items() if _body(t["src"]) == _body(src)]
+                if same:
+                    log["merged"].append(dict(name=name, why=f"same code as {same[0]}"))
+                    sandbox.set_library(self.sources())
+                    return same[0]
+            self.tools[name] = dict(src=src, doc=doc, born=day, last_used=day, uses=0, origin=origin, fp=fp)
+            log["kept"].append(dict(name=name, origin=origin, doc=doc, src=src))
+            return name
+
+        for s in solved:
+            try:
+                funcs = top_functions(s["code"])
+            except SyntaxError:
+                continue
+            mapping = {}
+            for name, src, doc in funcs:                       # helpers first
+                if name == "solve":
+                    continue
+                src = rename(src, mapping) if mapping else src
+                kept = add(name, src, doc, f"helper from task {s['task_id']}")
+                if kept and kept != name:
+                    mapping[name] = kept
+            for name, src, doc in funcs:                       # then the whole solve, named by the creature
+                if name != "solve":
+                    continue
+                src = rename(src, mapping) if mapping else src
+                new, doc2 = ("solved_" + s["task_id"].replace("-", "_"), doc)
+                if namer is not None:
+                    new, doc2 = namer(src, fallback=new)
+                add(new, rename(src, {"solve": new}), doc2 or doc, f"whole solution of task {s['task_id']}")
+
+        counts = {}
+        for ch in reflex_chains:
+            if ch and len(ch) == 2:
+                counts[tuple(ch)] = counts.get(tuple(ch), 0) + 1
+        for (a, b), n in counts.items():
+            if n >= 2:
+                name = f"{a}_then_{b}"
+                before = set(self.tools)
+                kept = add(name, f"def {name}(g):\n    return {b}({a}(g))",
+                           f"{a}, then {b} (chunked: the reflex used this pair {n} times on day {day})", "chunk")
+                if kept and kept not in before:
+                    log["chunked"].append(kept)
+
+        # prune
+        needed = set()
+        for n, t in self.tools.items():
+            needed |= names_used(t["src"]) & set(self.tools) - {n}
+        for n in list(self.tools):
+            t = self.tools[n]
+            if n not in needed and day - t["last_used"] >= self.idle_days:
+                del self.tools[n]
+                log["pruned"].append(dict(name=n, why=f"unused since day {t['last_used']}"))
+        while len(self.tools) > self.cap:
+            n = min((n for n in self.tools if n not in needed), key=lambda n: (self.tools[n]["uses"], self.tools[n]["last_used"]))
+            del self.tools[n]
+            log["pruned"].append(dict(name=n, why="library full"))
+        sandbox.set_library(self.sources())
+        return log
+
+
+========================================
+FILE: llm.py
+========================================
+"""The thinker: frozen Qwen3-1.7B writing code, or a mock that only exists to test the plumbing."""
+import random
+import re
+import time
+
+SYSTEM = ("You write short Python functions that transform grids. A grid is a list of lists of ints 0-9, "
+          "0 is the background. You may use numpy as np.")
+
+
+class Qwen:
+    def __init__(self, name="Qwen/Qwen3-1.7B", device=None):
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        self.torch = torch
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
+        self.tok = AutoTokenizer.from_pretrained(name)
+        self.model = AutoModelForCausalLM.from_pretrained(name, dtype=dtype).to(self.device).eval()
+        gpu = torch.cuda.get_device_name(0) if self.device == "cuda" else ""
+        self.describe = f"{name} on {self.device} {gpu}".strip()
+
+    def _chat(self, user):
+        msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
+        return self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+
+    def generate(self, prompt, k=4, max_new=384, seed=0, temperature=0.7, task=None):
+        torch = self.torch
+        torch.manual_seed(seed)
+        ids = self.tok(self._chat(prompt), return_tensors="pt").to(self.device)
+        with torch.no_grad():
+            out = self.model.generate(**ids, do_sample=True, temperature=temperature, top_p=0.95, top_k=20,
+                                      max_new_tokens=max_new, num_return_sequences=k,
+                                      pad_token_id=self.tok.pad_token_id or self.tok.eos_token_id)
+        gen = out[:, ids["input_ids"].shape[1]:]
+        res = []
+        for row in gen:
+            n = int((row != (self.tok.pad_token_id or self.tok.eos_token_id)).sum())
+            res.append((self.tok.decode(row, skip_special_tokens=True), n))
+        return res
+
+    def name(self, src, fallback):
+        prompt = ("Here is a grid function:\n```python\n" + src + "\n```\nGive it a short snake_case name and a "
+                  "one-line description of what it does to a grid. Answer in exactly this form:\n"
+                  "name: <snake_case_name>\ndoc: <one line>")
+        text, _ = self.generate(prompt, k=1, max_new=48, seed=1, temperature=0.3)[0]
+        m = re.search(r"name:\s*([a-z][a-z0-9_]{2,40})", text)
+        d = re.search(r"doc:\s*(.+)", text)
+        return (m.group(1) if m else fallback), (d.group(1).strip()[:120] if d else "")
+
+
+# ---------------------------------------------------------------- mock (plumbing only)
+
+_MOCK = {
+    "flip_lr": ("mirror_columns", "def mirror_columns(g):\n    \"\"\"Reverse each row.\"\"\"\n    return [r[::-1] for r in g]"),
+    "flip_ud": ("upside_down", "def upside_down(g):\n    \"\"\"Reverse the row order.\"\"\"\n    return g[::-1]"),
+    "rot90": ("turn_right", "def turn_right(g):\n    \"\"\"Rotate clockwise.\"\"\"\n    return np.rot90(np.array(g), -1).tolist()"),
+    "rot180": ("half_turn", "def half_turn(g):\n    \"\"\"Rotate 180 degrees.\"\"\"\n    return [r[::-1] for r in g[::-1]]"),
+    "transpose": ("swap_axes", "def swap_axes(g):\n    \"\"\"Transpose.\"\"\"\n    return [list(r) for r in zip(*g)]"),
+    "gravity": ("drop_down", "def drop_down(g):\n    \"\"\"Coloured cells fall down.\"\"\"\n    a = np.array(g)\n    o = np.zeros_like(a)\n    for c in range(a.shape[1]):\n        v = [x for x in a[:, c] if x]\n        if v:\n            o[len(a) - len(v):, c] = v\n    return o.tolist()"),
+    "crop": ("cut_to_content", "def cut_to_content(g):\n    \"\"\"Crop to the coloured cells.\"\"\"\n    a = np.array(g)\n    ys, xs = np.nonzero(a)\n    return a[ys.min():ys.max() + 1, xs.min():xs.max() + 1].tolist()"),
+    "scale2": ("double_size", "def double_size(g):\n    \"\"\"Each cell becomes 2x2.\"\"\"\n    return np.kron(np.array(g), np.ones((2, 2), int)).tolist()"),
+    "tile2": ("repeat_2x2", "def repeat_2x2(g):\n    \"\"\"Tile 2 by 2.\"\"\"\n    return np.tile(np.array(g), (2, 2)).tolist()"),
+    "mirror": ("add_mirror", "def add_mirror(g):\n    \"\"\"Append the mirror image on the right.\"\"\"\n    return [r + r[::-1] for r in g]"),
+}
+
+
+class Mock:
+    """Writes correct code with probability p, wrong code otherwise. It knows the hidden program, so it is only a
+    plumbing check: it shows that solutions run, tools are kept, merged, chunked and pruned, and the report renders.
+    Its numbers say nothing about Qwen."""
+    describe = "mock thinker (plumbing check only)"
+
+    def __init__(self, p=0.5):
+        self.p = p
+
+    def generate(self, prompt, k=4, max_new=384, seed=0, temperature=0.7, task=None):
+        rng = random.Random(seed)
+        res = []
+        for _ in range(k):
+            if task is None or rng.random() > self.p:
+                res.append(("```python\ndef solve(g):\n    return g[::-1]\n```", 20))
+                continue
+            helpers, body = [], "g"
+            for name, params in task["prog"]:
+                if name in _MOCK:
+                    fn, src = _MOCK[name]
+                    if f"- {fn}(" not in prompt:
+                        helpers.append(src)
+                    body = f"{fn}({body})"
+                else:
+                    body = f"_param_{name}({body}, {', '.join(map(str, params))})"
+                    helpers.append({
+                        "recolor": "def _param_recolor(g, a, b):\n    return [[b if v == a else v for v in r] for r in g]",
+                        "swap": "def _param_swap(g, a, b):\n    return [[b if v == a else a if v == b else v for v in r] for r in g]",
+                        "keep": "def _param_keep(g, a):\n    return [[v if v == a else 0 for v in r] for r in g]",
+                        "border": "def _param_border(g, c):\n    a = np.array(g)\n    a[0, :] = c\n    a[-1, :] = c\n    a[:, 0] = c\n    a[:, -1] = c\n    return a.tolist()",
+                    }[name].replace("_param_", "param_"))
+                    body = body.replace("_param_", "param_")
+            code = "\n\n".join(dict.fromkeys(helpers)) + f"\n\ndef solve(g):\n    return {body}\n"
+            res.append(("```python\n" + code + "```", 80 + 20 * len(helpers)))
+        time.sleep(0)
+        return res
+
+    def name(self, src, fallback):
+        return fallback, "whole solution (mock name)"
+
+
+========================================
+FILE: report.py
+========================================
+"""report.txt and a single-file workshop.html (open it in a browser, no server)."""
+import json
+import os
+
+
+def _line(name, s):
+    return (f"{name:9s} right {s['right']:.3f}  tokens/puzzle {s['tokens']:7.1f}  reflex {s['reflex']:2d} "
+            f"(right {s['reflex_right']})  qwen right {s['qwen_right']:2d}  fit-but-wrong {s['fit_but_wrong']:2d}  "
+            f"failed {s['failed']:2d}")
+
+
+def write_text(res, out):
+    L = [f"GridPuzzles  |  {res['thinker']}  |  {res['minutes']} min", ""]
+    prev = 0
+    for d in res["days"]:
+        L.append(f"Day {d['day']}  (library at dawn: {prev})")
+        prev = len(d["library"])
+        L.append("  " + _line("creature", d["sum_creature"]))
+        L.append("  " + _line("twin", d["sum_twin"]))
+        n = d["night"]
+        L.append(f"  night: kept {[k['name'] for k in n['kept']]}")
+        if n["merged"]:
+            L.append(f"         merged {[m['name'] for m in n['merged']]}")
+        if n["pruned"]:
+            L.append(f"         pruned {[p['name'] for p in n['pruned']]}")
+        L.append(f"         library now {len(d['library'])}")
+        L.append("")
+    ex = res.get("exam")
+    if ex:
+        L += ["EXAM (combinations never seen during the days)", "  " + _line("creature", ex["sum_creature"]),
+              "  " + _line("twin", ex["sum_twin"]), "", "  exam wins that depended on each tool:"]
+        for t, ids in sorted(ex["depends"].items(), key=lambda kv: -len(kv[1])):
+            L.append(f"    {t:30s} {len(ids)}  {' '.join(ids)}")
+    with open(os.path.join(out, "report.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(L) + "\n")
+
+
+def _slim(res):
+    """Drop the twin's sample code from the page to keep it small (results.json keeps everything)."""
+    r = json.loads(json.dumps(res))
+    for d in r["days"] + ([r["exam"]] if r.get("exam") else []):
+        for rec in d["twin"]:
+            for s in rec.get("samples", []):
+                s["code"] = s["code"][:600]
+    return r
+
+
+def write_report(res, out):
+    write_text(res, out)
+    with open(os.path.join(out, "workshop.html"), "w", encoding="utf-8") as f:
+        f.write(PAGE.replace("/*DATA*/null", json.dumps(_slim(res)).replace("</", "<\\/")))
+
+
+PAGE = r"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>GridPuzzles workshop</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#14161b;color:#e6e6e6;margin:0;padding:20px 28px}
+h1{font-size:20px;margin:0 0 4px} .sub{color:#9aa;font-size:13px;margin-bottom:16px}
+.tabs button{background:#232731;color:#ccc;border:0;padding:6px 12px;margin:0 4px 6px 0;border-radius:6px;cursor:pointer}
+.tabs button.on{background:#4a6cf7;color:#fff}
+.charts{display:flex;gap:18px;flex-wrap:wrap;margin:10px 0 18px}
+.chart{background:#1c1f27;border-radius:8px;padding:10px}
+.chart h3{font-size:13px;margin:0 0 6px;color:#bbc;font-weight:500}
+.cards{display:flex;flex-wrap:wrap;gap:12px}
+.card{background:#1c1f27;border-radius:8px;padding:10px;width:300px;cursor:pointer}
+.card .fam{font-size:12px;color:#9ab;margin-bottom:6px}
+.pair{display:flex;align-items:center;gap:6px} .arrow{color:#667}
+.badges{margin-top:8px;font-size:12px;display:flex;gap:6px;flex-wrap:wrap}
+.b{padding:2px 7px;border-radius:10px}
+.reflex{background:#1f6f43}.qwen{background:#2d4f9e}.failed{background:#444}.wrong{background:#8a3b2a}
+pre{background:#0f1115;padding:8px;border-radius:6px;font-size:11.5px;overflow:auto;max-height:340px;white-space:pre-wrap}
+.detail{display:none;margin-top:8px}.card.open{width:640px}.card.open .detail{display:block}
+table{border-collapse:collapse;font-size:12.5px} td,th{padding:4px 8px;border-bottom:1px solid #2a2e38;text-align:left;vertical-align:top}
+.small{font-size:12px;color:#9aa}
+</style></head><body>
+<h1>GridPuzzles: a frozen Qwen that keeps the tools it writes</h1>
+<div class="sub" id="sub"></div>
+<div class="charts" id="charts"></div>
+<div class="tabs" id="tabs"></div>
+<div id="view"></div>
+<script>
+const R=/*DATA*/null;
+const COL=['#111','#1e93ff','#f93c31','#4fcc30','#ffdc00','#999','#e53aa3','#ff851b','#87d8f1','#921231'];
+function grid(g,px){const c=document.createElement('canvas');const h=g.length,w=g[0].length;
+ const s=Math.max(4,Math.min(px||12,Math.floor(84/Math.max(h,w))));c.width=w*s;c.height=h*s;const x=c.getContext('2d');
+ for(let i=0;i<h;i++)for(let j=0;j<w;j++){x.fillStyle=COL[g[i][j]];x.fillRect(j*s,i*s,s-1,s-1)}return c}
+function el(t,cls,txt){const e=document.createElement(t);if(cls)e.className=cls;if(txt!=null)e.textContent=txt;return e}
+function badge(who,r){const cls=r.route==='failed'?'failed':(r.right?r.route:'wrong');
+ return el('span','b '+cls,`${who}: ${r.route}${r.route!=='failed'?(r.right?' ✓':' ✗'):''} · ${r.tokens} tok`)}
+function chart(title,series,maxY){const W=300,H=140,P=28;const n=Math.max(...series.map(s=>s.v.length));
+ const svg=`<svg width="${W}" height="${H}">`+[0,0.5,1].map(f=>`<line x1="${P}" x2="${W-6}" y1="${H-P-(H-P-8)*f}" y2="${H-P-(H-P-8)*f}" stroke="#2a2e38"/><text x="2" y="${H-P-(H-P-8)*f+4}" fill="#778" font-size="10">${+(maxY*f).toFixed(maxY<2?2:0)}</text>`).join('')+
+ series.map(s=>{const pts=s.v.map((y,i)=>[P+(W-P-10)*(n<2?0.5:i/(n-1)),H-P-(H-P-8)*(y/maxY)]);
+  return `<polyline fill="none" stroke="${s.c}" stroke-width="2" points="${pts.map(p=>p.join(',')).join(' ')}"/>`+pts.map(p=>`<circle cx="${p[0]}" cy="${p[1]}" r="3" fill="${s.c}"/>`).join('')}).join('')+
+ series[0].v.map((_,i)=>`<text x="${P+(W-P-10)*(n<2?0.5:i/(n-1))-4}" y="${H-8}" fill="#778" font-size="10">${i+1}</text>`).join('')+'</svg>';
+ const d=el('div','chart');d.innerHTML=`<h3>${title}</h3>`+svg+`<div class="small">`+series.map(s=>`<span style="color:${s.c}">■</span> ${s.n} `).join('')+'</div>';return d}
+function cards(cs,ts){const wrap=el('div','cards');cs.forEach((r,i)=>{const t=ts[i];const c=el('div','card');
+ c.appendChild(el('div','fam',`${r.id} · ${r.family.join(' → ')}`));const p=el('div','pair');
+ p.appendChild(grid(r.train[0][0]));p.appendChild(el('span','arrow','→'));p.appendChild(grid(r.train[0][1]));c.appendChild(p);
+ const bs=el('div','badges');bs.appendChild(badge('creature',r));bs.appendChild(badge('twin',t));c.appendChild(bs);
+ const d=el('div','detail');d.appendChild(el('div','small','hidden program: '+r.prog.map(p=>p[0]+(p[1].length?'('+p[1].join(',')+')':'')).join(' → ')));
+ const tp=el('div','pair');tp.appendChild(el('span','small','test: '));tp.appendChild(grid(r.test[0][0]));tp.appendChild(el('span','arrow','→'));tp.appendChild(grid(r.test[0][1]));
+ if(r.outputs&&Array.isArray(r.outputs[0])){tp.appendChild(el('span','small',' creature made '));tp.appendChild(grid(r.outputs[0]))}d.appendChild(tp);
+ d.appendChild(el('div','small','creature'+(r.uses&&r.uses.length?' (tools used: '+r.uses.join(', ')+')':'')+':'));
+ d.appendChild(el('pre','',r.code||(r.samples&&r.samples[0]?'(no sample fit the examples)\n\nfirst sample:\n'+r.samples[0].code:'')));
+ d.appendChild(el('div','small','twin:'));d.appendChild(el('pre','',t.code||(t.samples&&t.samples[0]?'(no sample fit the examples)\n\nfirst sample:\n'+t.samples[0].code:'')));
+ c.appendChild(d);c.onclick=e=>{if(e.target.tagName!=='PRE')c.classList.toggle('open')};wrap.appendChild(c)});return wrap}
+function nightView(d){const v=el('div');const n=d.night;const t=el('table');t.innerHTML='<tr><th>night '+d.day+'</th><th>tool</th><th>why / what</th></tr>';
+ [['kept',n.kept],['chunked',n.chunked.map(x=>({name:x}))],['merged',n.merged],['pruned',n.pruned],['refused',n.refused]].forEach(([k,a])=>a.forEach(x=>{
+  const tr=el('tr');tr.appendChild(el('td','',k));tr.appendChild(el('td','',x.name));tr.appendChild(el('td','',x.why||x.doc||x.origin||''));t.appendChild(tr)}));
+ v.appendChild(t);return v}
+function libView(lib){const v=el('div');const t=el('table');t.innerHTML='<tr><th>tool</th><th>uses</th><th>born</th><th>origin</th><th>source</th></tr>';
+ lib.slice().sort((a,b)=>b.uses-a.uses).forEach(x=>{const tr=el('tr');tr.appendChild(el('td','',x.name+'\n'));tr.lastChild.appendChild(el('div','small',x.doc));
+  tr.appendChild(el('td','',x.uses));tr.appendChild(el('td','','day '+x.born));tr.appendChild(el('td','small',x.origin));const td=el('td');td.appendChild(el('pre','',x.src));tr.appendChild(td);t.appendChild(tr)});
+ v.appendChild(t);return v}
+function show(k){document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('on',b.dataset.k===k));const v=document.getElementById('view');v.innerHTML='';
+ if(k==='exam'){const e=R.exam;v.appendChild(el('p','small',`Exam: creature right ${e.sum_creature.right} at ${e.sum_creature.tokens} tok/puzzle (reflex ${e.sum_creature.reflex}); twin right ${e.sum_twin.right} at ${e.sum_twin.tokens} tok/puzzle.`));
+  const dt=el('table');dt.innerHTML='<tr><th>tool</th><th>exam wins that depended on it</th></tr>'+Object.entries(e.depends).sort((a,b)=>b[1].length-a[1].length).map(([t,ids])=>`<tr><td>${t}</td><td>${ids.length}: ${ids.join(' ')}</td></tr>`).join('');v.appendChild(dt);v.appendChild(el('p'));
+  v.appendChild(cards(e.creature,e.twin))}
+ else if(k==='lib'){v.appendChild(libView(R.days[R.days.length-1].library))}
+ else{const d=R.days[+k];v.appendChild(nightView(d));v.appendChild(el('p'));v.appendChild(cards(d.creature,d.twin))}}
+const s=R.settings;document.getElementById('sub').textContent=`${R.thinker} · ${R.days.length} days × ${s.per_day} puzzles · k=${s.k} samples · ${R.minutes} min`+(s.mock?' · MOCK THINKER: plumbing only, not a result':'');
+const ch=document.getElementById('charts');
+ch.appendChild(chart('right on held-back inputs',[{n:'creature',c:'#4a9cf7',v:R.days.map(d=>d.sum_creature.right)},{n:'twin',c:'#e0a03a',v:R.days.map(d=>d.sum_twin.right)}],1));
+const mt=Math.max(1,...R.days.map(d=>Math.max(d.sum_creature.tokens,d.sum_twin.tokens)));
+ch.appendChild(chart('Qwen tokens per puzzle',[{n:'creature',c:'#4a9cf7',v:R.days.map(d=>d.sum_creature.tokens)},{n:'twin',c:'#e0a03a',v:R.days.map(d=>d.sum_twin.tokens)}],mt));
+const ml=Math.max(1,...R.days.map(d=>d.library.length));
+ch.appendChild(chart('library size after each night / puzzles solved by reflex',[{n:'tools',c:'#7bd88f',v:R.days.map(d=>d.library.length)},{n:'reflex solves',c:'#c678dd',v:R.days.map(d=>d.sum_creature.reflex)}],Math.max(ml,...R.days.map(d=>d.sum_creature.reflex))));
+const tabs=document.getElementById('tabs');R.days.forEach((d,i)=>{const b=el('button','',`day ${d.day}`);b.dataset.k=''+i;b.onclick=()=>show(''+i);tabs.appendChild(b)});
+if(R.exam){const b=el('button','','exam');b.dataset.k='exam';b.onclick=()=>show('exam');tabs.appendChild(b)}
+const lb=el('button','','library');lb.dataset.k='lib';lb.onclick=()=>show('lib');tabs.appendChild(lb);
+show(R.exam?'exam':''+(R.days.length-1));
+</script></body></html>
+"""
+
+
+========================================
+FILE: requirements.txt
+========================================
+numpy
+torch
+transformers>=4.56
+accelerate
+
+
+========================================
+FILE: sandbox.py
+========================================
+"""Runs the creature's own code in a separate, timed worker process.
+
+This is a guard, not a real security sandbox: generated code is screened for obvious escapes (dunders, files,
+os/sys/subprocess), gets a small set of builtins and may import only numpy, math, itertools, collections,
+functools and copy. A call that runs longer than the timeout kills the worker, which is then restarted.
+"""
+import multiprocessing as mp
+import re
+
+ALLOWED_IMPORTS = {"numpy", "math", "itertools", "collections", "functools", "copy"}
+BANNED = re.compile(r"__|\bopen\s*\(|\beval\b|\bexec\b|\bcompile\b|\bglobals\b|\blocals\b|\bgetattr\b|\bsetattr\b|"
+                    r"\bimport\s+(os|sys|subprocess|shutil|socket|pathlib|pickle|ctypes)|\bfrom\s+(os|sys|subprocess|"
+                    r"shutil|socket|pathlib|pickle|ctypes)\b|np\.(load|save|fromfile|tofile|memmap|genfromtxt|loadtxt|savetxt)")
+
+
+def screen(code):
+    m = BANNED.search(code)
+    return None if m is None else f"refused: uses {m.group(0)!r}"
+
+
+# ------------------------------------------------------------------ worker side
+
+def _safe_import(name, *args, **kw):
+    if name.split(".")[0] not in ALLOWED_IMPORTS:
+        raise ImportError(f"import of {name} not allowed")
+    return __import__(name, *args, **kw)
+
+
+def _builtins():
+    import builtins as b
+    names = ["abs", "all", "any", "bool", "dict", "enumerate", "filter", "float", "int", "isinstance", "len",
+             "list", "map", "max", "min", "range", "reversed", "round", "set", "sorted", "str", "sum", "tuple",
+             "zip", "frozenset", "divmod", "pow", "slice", "iter", "next", "print", "Exception", "ValueError",
+             "IndexError", "KeyError", "TypeError", "ZeroDivisionError", "StopIteration", "AssertionError", "True",
+             "False", "None"]
+    d = {n: getattr(b, n) for n in names if hasattr(b, n)}
+    d["__import__"] = _safe_import
+    d["print"] = lambda *a, **k: None
+    return d
+
+
+def _norm(x):
+    import numpy as np
+    a = np.asarray(x)
+    if a.ndim != 2 or a.size == 0 or a.shape[0] > 30 or a.shape[1] > 30:
+        raise ValueError(f"not a grid (shape {a.shape})")
+    a = a.astype(int)
+    if a.min() < 0 or a.max() > 9:
+        raise ValueError("values outside 0-9")
+    return a.tolist()
+
+
+def _worker(conn):
+    import inspect
+    import numpy as np
+    lib = {}                 # name -> function
+    base = {"__builtins__": _builtins(), "np": np, "numpy": np}
+
+    def namespace():
+        ns = dict(base)
+        ns.update(lib)
+        return ns
+
+    def call(f, g):
+        return _norm(f([row[:] for row in g]))
+
+    while True:
+        msg = conn.recv()
+        op = msg[0]
+        try:
+            if op == "library":
+                lib.clear()
+                ns = dict(base)
+                bad = {}
+                for name, src in msg[1]:
+                    try:
+                        exec(src, ns)
+                    except Exception as e:                  # noqa: BLE001
+                        bad[name] = repr(e)
+                for name, _ in msg[1]:
+                    if name in ns and callable(ns[name]):
+                        lib[name] = ns[name]
+                # every tool shares one namespace, so tools can call each other
+                for f in lib.values():
+                    if hasattr(f, "__globals__"):
+                        f.__globals__.update(lib)
+                ar = {}
+                for n, f in lib.items():
+                    try:
+                        ps = [p for p in inspect.signature(f).parameters.values() if p.default is p.empty]
+                        ar[n] = len(ps)
+                    except (TypeError, ValueError):
+                        ar[n] = -1
+                conn.send(("ok", dict(arity=ar, bad=bad)))
+            elif op == "run":                                 # define code, call solve on each input
+                code, inputs, fname = msg[1], msg[2], msg[3]
+                ns = namespace()
+                exec(code, ns)
+                f = ns[fname]
+                outs = []
+                for g in inputs:
+                    try:
+                        outs.append(call(f, g))
+                    except Exception as e:                  # noqa: BLE001
+                        outs.append("error: " + repr(e)[:200])
+                conn.send(("ok", outs))
+            elif op == "tool":                                # run library tools on inputs
+                names, inputs = msg[1], msg[2]
+                res = {}
+                for n in names:
+                    row = []
+                    for g in inputs:
+                        try:
+                            row.append(call(lib[n], g))
+                        except Exception as e:              # noqa: BLE001
+                            row.append("error: " + repr(e)[:80])
+                    res[n] = row
+                conn.send(("ok", res))
+            elif op == "reflex":                              # chains of one-argument tools, depth 1..max
+                pairs, names, depth = msg[1], msg[2], msg[3]
+                ins = [p[0] for p in pairs]
+                want = [p[1] for p in pairs]
+                checks = 0
+                frontier = [((), ins)]
+                found = None
+                for _ in range(depth):
+                    nxt = []
+                    for chain, cur in frontier:
+                        for n in names:
+                            checks += 1
+                            try:
+                                out = [call(lib[n], g) for g in cur]
+                            except Exception:               # noqa: BLE001
+                                continue
+                            if out == want:
+                                found = list(chain + (n,))
+                                break
+                            if out != cur:
+                                nxt.append((chain + (n,), out))
+                        if found:
+                            break
+                    if found:
+                        break
+                    frontier = nxt
+                conn.send(("ok", dict(chain=found, checks=checks)))
+            else:
+                conn.send(("err", f"unknown op {op}"))
+        except Exception as e:                              # noqa: BLE001
+            conn.send(("err", repr(e)[:300]))
+
+
+# ------------------------------------------------------------------ parent side
+
+class Sandbox:
+    def __init__(self, timeout=3.0):
+        self.timeout = timeout
+        self.ctx = mp.get_context("spawn")
+        self.lib_msg = ("library", [])
+        self.arity = {}
+        self._start()
+
+    def _start(self):
+        self.parent, child = self.ctx.Pipe()
+        self.proc = self.ctx.Process(target=_worker, args=(child,), daemon=True)
+        self.proc.start()
+        self._ask(self.lib_msg, restart=False)
+
+    def _ask(self, msg, timeout=None, restart=True):
+        self.parent.send(msg)
+        if self.parent.poll(timeout or self.timeout * 10 if msg[0] in ("library", "reflex") else timeout or self.timeout):
+            status, val = self.parent.recv()
+            return status, val
+        self.proc.kill()
+        self.proc.join()
+        if restart:
+            self._start()
+        return "err", "timeout"
+
+    def set_library(self, tools):
+        """tools: list of (name, source). Returns {name: arity} and sources that failed to define."""
+        self.lib_msg = ("library", list(tools))
+        st, val = self._ask(self.lib_msg)
+        if st != "ok":
+            raise RuntimeError(val)
+        self.arity = val["arity"]
+        return val
+
+    def run(self, code, inputs, fname="solve"):
+        why = screen(code)
+        if why:
+            return [why] * len(inputs)
+        st, val = self._ask(("run", code, inputs, fname))
+        return val if st == "ok" else ["error: " + str(val)] * len(inputs)
+
+    def tools(self, names, inputs):
+        st, val = self._ask(("tool", names, inputs), timeout=self.timeout * 10)
+        return val if st == "ok" else {}
+
+    def reflex(self, pairs, depth=2):
+        names = [n for n, a in self.arity.items() if a == 1]
+        if not names:
+            return None, 0
+        st, val = self._ask(("reflex", pairs, names, depth))
+        if st != "ok":
+            return None, 0
+        return val["chain"], val["checks"]
+
+    def close(self):
+        try:
+            self.proc.kill()
+        except Exception:                                   # noqa: BLE001
+            pass
+
+
+========================================
+FILE: test_workshop.py
+========================================
+"""Plumbing tests: python3.13 test_workshop.py"""
+import random
+
+from grids import PRIMS, day_tasks, exam_tasks, make_task, run_program
+from library import Library, extract_code, rename
+from sandbox import Sandbox
+
+FLIP = "def flip_rows(g):\n    \"\"\"Reverse row order.\"\"\"\n    return g[::-1]"
+MIRROR = "def mirror(g):\n    return [r[::-1] for r in g]"
+
+
+def test_tasks():
+    rng = random.Random(0)
+    for t in day_tasks(rng, 3, 30):
+        for a, b in t["train"] + t["test"]:
+            assert run_program([(n, tuple(p)) for n, p in t["prog"]], a) == b and a != b
+    fams = [t["family"] for t in day_tasks(rng, 3, 30)]
+    for t in exam_tasks(rng, 10, fams):
+        assert t["family"] not in fams and len(t["family"]) >= 2
+    assert len(PRIMS) == 14
+
+
+def test_sandbox(box):
+    g = [[1, 2], [3, 4]]
+    assert box.run("def solve(g):\n    return g[::-1]", [g]) == [[[3, 4], [1, 2]]]
+    assert box.run("import os\ndef solve(g):\n    return g", [g])[0].startswith("refused")
+    assert box.run("def solve(g):\n    return open('x').read()", [g])[0].startswith("refused")
+    assert box.run("def solve(g):\n    return 5", [g])[0].startswith("error")
+    out = box.run("def solve(g):\n    while True:\n        pass", [g])
+    assert out[0].startswith("error") and "timeout" in out[0]
+    assert box.run("def solve(g):\n    return g", [g]) == [g]        # restarted after the timeout
+
+
+def test_reflex_and_library(box):
+    lib = Library(idle_days=2)
+    t = make_task(random.Random(3), 1)
+    while t["family"] != ["flip_ud"]:
+        t = make_task(random.Random(random.random()), 1)
+    log = lib.consolidate(box, 1, [dict(code=FLIP + "\n\ndef solve(g):\n    return flip_rows(g)", task_id="d1-00")],
+                          [], namer=None)
+    assert [k["name"] for k in log["kept"]] == ["flip_rows"]                    # the whole solve merges into it
+    assert log["merged"] and box.arity["flip_rows"] == 1
+    chain, _ = box.reflex(t["train"], depth=2)
+    assert chain == ["flip_rows"]
+    # same behaviour, different code -> merged; then chunking a pair used twice
+    lib.consolidate(box, 2, [dict(code=MIRROR + "\n\ndef solve(g):\n    return mirror(g)", task_id="d2-00"),
+                             dict(code="def flip2(g):\n    return list(reversed(g))\n\ndef solve(g):\n    return flip2(g)",
+                                  task_id="d2-01")], [], namer=None)
+    assert "mirror" in lib.tools and "flip2" not in lib.tools
+    lib.mark_used(["mirror", "flip_rows"], 3)
+    log = lib.consolidate(box, 3, [], [["flip_rows", "mirror"], ["flip_rows", "mirror"]], namer=None)
+    assert log["chunked"] == ["flip_rows_then_mirror"]
+    assert box.tools(["flip_rows_then_mirror"], [[[1, 2], [3, 4]]])["flip_rows_then_mirror"] == [[[4, 3], [2, 1]]]
+    # prune: idle tools go, but not ones another tool calls
+    log = lib.consolidate(box, 6, [], [], namer=None)
+    assert "flip_rows_then_mirror" not in lib.tools
+    lib.tools["keepme"] = dict(src="def keepme(g):\n    return mirror(g)", doc="", born=6, last_used=6, uses=1,
+                               origin="t", fp=None)
+    lib.tools["mirror"]["last_used"] = 0
+    lib.consolidate(box, 7, [], [], namer=None)
+    assert "mirror" in lib.tools
+
+
+def test_text():
+    assert extract_code("x\n```python\ndef solve(g):\n    return g\n```\n") .startswith("def solve")
+    assert "def b(" in rename("def a(g):\n    return a(g)", {"a": "b"}) and "return b(g)" in rename("def a(g):\n    return a(g)", {"a": "b"})
+
+
+if __name__ == "__main__":
+    test_tasks()
+    test_text()
+    b = Sandbox(timeout=1.0)
+    try:
+        test_sandbox(b)
+        test_reflex_and_library(b)
+    finally:
+        b.close()
+    print("all tests pass")
+
+
+========================================
+FILE: workshop.py
+========================================
+"""GridPuzzles: a frozen Qwen3-1.7B that builds its own tool library by solving grid puzzles.
+
+Day:   each puzzle is shown as 3 example pairs. The creature first tries its reflex: chains of up to two of its own
+       one-argument tools, checked on the examples, no Qwen at all. If that fails, Qwen writes code (k samples) that
+       may call any tool in the library. The first sample that reproduces all examples is committed and judged on
+       2 held-back inputs. Cost = tokens Qwen generated.
+Night: tools are kept from solutions that were right on the held-back inputs, merged when they behave like a kept
+       tool, chunked when the reflex used the same pair twice, pruned when idle (see library.py).
+Twin:  the same Qwen on the same puzzles with the same samples, but it never keeps anything (no library, no reflex).
+Exam:  after the last night, puzzles whose combination of steps never appeared during the days. Creature with its
+       final library against the twin, plus which tools each exam win depended on.
+
+    python3.13 workshop.py            # Qwen3-1.7B, 6 days x 20 puzzles, exam of 30
+    python3.13 workshop.py --mock     # plumbing check with a mock thinker, no model download
+"""
+import argparse
+import json
+import os
+import random
+import time
+
+from grids import day_tasks, exam_tasks, grid_text
+from library import Library, extract_code
+from sandbox import Sandbox
+
+
+def say(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def prompt_for(task, lib, arity):
+    parts = []
+    if lib is not None and lib.tools:
+        parts.append("These functions already exist and you can call them directly (do not redefine them):\n"
+                     + lib.listing(arity))
+    for i, (a, b) in enumerate(task["train"], 1):
+        parts.append(f"Example {i} input:\n{grid_text(a)}\nExample {i} output:\n{grid_text(b)}")
+    parts.append("Write a Python function solve(g) that turns every example input into its output. You may "
+                 "define helper functions with clear snake_case names and a one-line docstring; helpers that work "
+                 "are kept for future puzzles. Do not use input(), files or __name__. Reply with one ```python "
+                 "code block and nothing else.")
+    return "\n\n".join(parts)
+
+
+class Creature:
+    def __init__(self, name, llm, keeps, k, max_new):
+        self.name = name
+        self.llm = llm
+        self.lib = Library() if keeps else None
+        self.box = Sandbox()
+        self.k = k
+        self.max_new = max_new
+
+    def attempt(self, task, tid, day, seed):
+        ins = [a for a, _ in task["train"]]
+        want = [b for _, b in task["train"]]
+        tins = [a for a, _ in task["test"]]
+        twant = [b for _, b in task["test"]]
+        rec = dict(id=tid, family=task["family"], prog=task["prog"], train=task["train"], test=task["test"])
+        t0 = time.time()
+        if self.lib is not None and self.lib.tools:
+            chain, checks = self.box.reflex(task["train"], depth=2)
+            rec["reflex_checks"] = checks
+            if chain:
+                code = "def solve(g):\n    return " + "(".join(reversed(chain)) + "(g" + ")" * len(chain) + "\n"
+                out = self.box.run(code, tins)
+                rec.update(route="reflex", chain=chain, code=code, tokens=0, right=out == twant,
+                           uses=sorted(self.lib.used_by(code)), outputs=out, secs=round(time.time() - t0, 2))
+                self.lib.mark_used(rec["uses"], day)
+                return rec
+        arity = self.box.arity
+        samples = self.llm.generate(prompt_for(task, self.lib, arity), k=self.k, max_new=self.max_new, seed=seed,
+                                    task=task)
+        rec["tokens"] = sum(n for _, n in samples)
+        rec["samples"] = []
+        for text, n in samples:
+            code = extract_code(text)
+            out = self.box.run(code, ins) if "def solve" in code else ["no solve()"] * len(ins)
+            ok = out == want
+            rec["samples"].append(dict(code=code[:3000], fits=ok, first_error=next(
+                (o for o in out if isinstance(o, str)), None)))
+            if ok and "route" not in rec:
+                tout = self.box.run(code, tins)
+                uses = sorted(self.lib.used_by(code)) if self.lib is not None else []
+                rec.update(route="qwen", code=code, right=tout == twant, uses=uses, outputs=tout)
+                if self.lib is not None:
+                    self.lib.mark_used(uses, day)
+        if "route" not in rec:
+            rec.update(route="failed", right=False, uses=[])
+        rec["secs"] = round(time.time() - t0, 2)
+        return rec
+
+    def night(self, day, recs, namer):
+        if self.lib is None:
+            return None
+        solved = [dict(code=r["code"], task_id=r["id"]) for r in recs if r["route"] == "qwen" and r["right"]]
+        chains = [r["chain"] for r in recs if r["route"] == "reflex"]
+        return self.lib.consolidate(self.box, day, solved, chains, namer=namer)
+
+
+def summary(recs):
+    n = len(recs)
+    return dict(n=n, right=round(sum(r["right"] for r in recs) / n, 3),
+                tokens=round(sum(r["tokens"] for r in recs) / n, 1),
+                reflex=sum(r["route"] == "reflex" for r in recs),
+                reflex_right=sum(r["route"] == "reflex" and r["right"] for r in recs),
+                qwen_right=sum(r["route"] == "qwen" and r["right"] for r in recs),
+                failed=sum(r["route"] == "failed" for r in recs),
+                fit_but_wrong=sum(r["route"] != "failed" and not r["right"] for r in recs))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--days", type=int, default=6)
+    ap.add_argument("--per-day", type=int, default=20)
+    ap.add_argument("--exam", type=int, default=30)
+    ap.add_argument("--k", type=int, default=4, help="code samples per puzzle")
+    ap.add_argument("--max-new", type=int, default=384)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--model", default="Qwen/Qwen3-1.7B")
+    ap.add_argument("--mock", action="store_true", help="plumbing check: mock thinker, no model")
+    ap.add_argument("--out", default="runs")
+    args = ap.parse_args()
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    out = os.path.join(args.out, stamp + ("_mock" if args.mock else ""))
+    os.makedirs(out, exist_ok=True)
+    t_start = time.time()
+
+    if args.mock:
+        from llm import Mock
+        llm = Mock()
+    else:
+        from llm import Qwen
+        say(f"loading {args.model} ...")
+        llm = Qwen(args.model)
+    say("thinker:", llm.describe)
+
+    creature = Creature("creature", llm, keeps=True, k=args.k, max_new=args.max_new)
+    twin = Creature("twin", llm, keeps=False, k=args.k, max_new=args.max_new)
+    rng = random.Random(args.seed)
+    seen_families = []
+    days = []
+    for day in range(1, args.days + 1):
+        tasks = day_tasks(rng, day, args.per_day)
+        seen_families += [t["family"] for t in tasks]
+        rc, rt = [], []
+        for i, t in enumerate(tasks):
+            tid = f"d{day}-{i:02d}"
+            seed = args.seed * 100000 + day * 1000 + i
+            a = creature.attempt(t, tid, day, seed)
+            b = twin.attempt(t, tid, day, seed)
+            rc.append(a)
+            rt.append(b)
+            say(f"day {day} {tid} {'+'.join(t['family']):28s} creature {a['route']:6s} {'right' if a['right'] else '-':5s}"
+                f" {a['tokens']:5d} tok | twin {b['route']:6s} {'right' if b['right'] else '-':5s} {b['tokens']:5d} tok")
+        sc, st = summary(rc), summary(rt)
+        say(f"DAY {day}: creature right {sc['right']} ({sc['tokens']} tok/puzzle, reflex {sc['reflex']}) | "
+            f"twin right {st['right']} ({st['tokens']} tok/puzzle) | library {len(creature.lib.tools)}")
+        t0 = time.time()
+        log = creature.night(day, rc, namer=llm.name)
+        say(f"NIGHT {day}: kept {len(log['kept'])}, merged {len(log['merged'])}, chunked {len(log['chunked'])}, "
+            f"pruned {len(log['pruned'])}, refused {len(log['refused'])} -> library {len(creature.lib.tools)} "
+            f"({time.time() - t0:.0f}s)")
+        days.append(dict(day=day, creature=rc, twin=rt, sum_creature=sc, sum_twin=st, night=log,
+                         library=creature.lib.snapshot()))
+        save(out, args, llm, days, None, t_start)
+
+    say("EXAM: unfamiliar combinations")
+    exam = exam_tasks(rng, args.exam, seen_families)
+    ec, et = [], []
+    for i, t in enumerate(exam):
+        tid = f"exam-{i:02d}"
+        seed = args.seed * 100000 + 99000 + i
+        a = creature.attempt(t, tid, args.days + 1, seed)
+        b = twin.attempt(t, tid, args.days + 1, seed)
+        ec.append(a)
+        et.append(b)
+        say(f"exam {tid} {'+'.join(t['family']):28s} creature {a['route']:6s} {'right' if a['right'] else '-':5s} "
+            f"{a['tokens']:5d} tok | twin {b['route']:6s} {'right' if b['right'] else '-':5s} {b['tokens']:5d} tok")
+    deps = {}
+    for r in ec:
+        if r["right"]:
+            for u in r["uses"]:
+                deps.setdefault(u, []).append(r["id"])
+    exam_res = dict(creature=ec, twin=et, sum_creature=summary(ec), sum_twin=summary(et), depends=deps)
+    say(f"EXAM: creature right {exam_res['sum_creature']['right']} ({exam_res['sum_creature']['tokens']} tok) | "
+        f"twin right {exam_res['sum_twin']['right']} ({exam_res['sum_twin']['tokens']} tok)")
+    save(out, args, llm, days, exam_res, t_start)
+    with open(os.path.join(out, "library.py"), "w", encoding="utf-8") as f:
+        f.write("# The creature's tool library after the last night. Written by Qwen, kept by the night rules.\n"
+                "import numpy as np\n\n")
+        for n, t in creature.lib.tools.items():
+            f.write(f"# uses {t['uses']}, born day {t['born']}, {t['origin']}\n{t['src']}\n\n")
+    creature.box.close()
+    twin.box.close()
+    say(f"done in {(time.time() - t_start) / 60:.1f} min -> {out}")
+
+
+def save(out, args, llm, days, exam, t_start):
+    from report import write_report
+    res = dict(settings=vars(args), thinker=llm.describe, minutes=round((time.time() - t_start) / 60, 1),
+               days=days, exam=exam)
+    with open(os.path.join(out, "results.json"), "w", encoding="utf-8") as f:
+        json.dump(res, f)
+    write_report(res, out)
+
+
+if __name__ == "__main__":
+    main()
+
+

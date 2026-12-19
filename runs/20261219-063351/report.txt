@@ -1,0 +1,19 @@
+GridPuzzles  |  Qwen/Qwen3-1.7B on cuda NVIDIA GeForce RTX 3060  |  8.2 min
+
+Day 1  (library at dawn: 0)
+  creature  right 0.000  tokens/puzzle   784.0  reflex  0 (right 0)  qwen right  0  fit-but-wrong  0  failed  5
+  twin      right 0.000  tokens/puzzle   784.0  reflex  0 (right 0)  qwen right  0  fit-but-wrong  0  failed  5
+  night: kept []
+         library now 0
+
+Day 2  (library at dawn: 0)
+  creature  right 0.000  tokens/puzzle   628.8  reflex  0 (right 0)  qwen right  0  fit-but-wrong  0  failed  5
+  twin      right 0.000  tokens/puzzle   628.8  reflex  0 (right 0)  qwen right  0  fit-but-wrong  0  failed  5
+  night: kept []
+         library now 0
+
+EXAM (combinations never seen during the days)
+  creature  right 0.000  tokens/puzzle   753.0  reflex  0 (right 0)  qwen right  0  fit-but-wrong  0  failed  5
+  twin      right 0.000  tokens/puzzle   753.0  reflex  0 (right 0)  qwen right  0  fit-but-wrong  0  failed  5
+
+  exam wins that depended on each tool:
